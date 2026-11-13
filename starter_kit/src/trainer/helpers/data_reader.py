@@ -41,7 +41,7 @@ def read_transform_dico(path: str) -> Tuple[np.ndarray, np.ndarray, Optional[np.
 
     # 3. Handle if-else to encode labels or return None
     if has_label:
-        transformed_labels = label_encoder.transform(y=df["GOLD_NLI_LABELS"])
+        transformed_labels = label_encoder.transform(y=df["GOLD_NLI_LABELS"]).astype(np.int64)
     else:
         transformed_labels = None
     
