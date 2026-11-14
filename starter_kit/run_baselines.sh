@@ -19,9 +19,11 @@ run() {
     > "logs/$NAME.log" 2>&1
 }
 
-for SEED in 42 43 44; do
-  run answerdotai/ModernBERT-base 1 $SEED 64          # English baseline
-  for TRACK in 1 2 3 4; do
-    run jhu-clsp/mmBERT-base $TRACK $SEED 96           # multilingual baseline
-  done
+run jhu-clsp/mmBERT-base 4 42 96  
+
+# for SEED in 42 43 44; do
+#   run answerdotai/ModernBERT-base 1 $SEED 64          # English baseline
+#   for TRACK in 1 2 3 4; do
+#     run jhu-clsp/mmBERT-base $TRACK $SEED 96           # multilingual baseline
+#   done
 done
