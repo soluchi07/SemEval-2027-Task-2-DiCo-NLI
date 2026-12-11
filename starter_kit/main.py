@@ -5,23 +5,38 @@ import os
 import torch
 import optuna
 import gc
+import numpy as np
 from optuna.trial import *
 
-def objective(trial: optuna.trial.Trial, params: Dict[str, Union[str, int, float, bool, None]]):
+def objective(trial: optuna.trial.Trial, params: Dict[str, Union[str, int, float, bool, None]], folds_dir: str, n_folds: int):
     params["batch_size"] = trial.suggest_int(name="batch_size", low=8, high=64, step=8)
     params["num_epochs"] = trial.suggest_int(name="num_epochs", low=1, high=10, step=1)
     params["lr"] = trial.suggest_categorical(name="lr", choices=[1e-6, 5e-6, 8e-6, 9e-6, 1e-5, 1.5e-5, 2e-5, 2.5e-5, 3e-5, 4e-5, 5e-5, 8e-5, 1e-4])
     params["wd"] = trial.suggest_categorical(name="wd", choices=[1e-6, 5e-6, 8e-6, 1e-5, 5e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2, 5e-2, 1e-1])
     params["dropout"] = trial.suggest_float(name="dropout", low=0.0, high=0.5, step=0.1)
     params["warmup_pcrt"] = trial.suggest_float(name="warmup_pcrt", low=0.01, high=0.1, step=0.01)
-    params["optuna"] = trial
-    params: Dict[str, Union[str, int, float, bool, optuna.trial.Trial, None]]
-    
-    trainer = Trainer(params=params)
-    score = trainer.evaluation_loop(partition="dev", print_results=False)["f1_weighted"]
-    gc.collect()
-    torch.cuda.empty_cache()
-    return score
+
+    # Train and evaluate one model per fold with the SAME hyperparameters; the trial's value is the mean dev weighted F1.
+    fold_scores = []
+    for fold in range(n_folds):
+        fold_params = dict(params)  # copy: Trainer mutates its params
+        fold_params["train_path"] = os.path.join(folds_dir, f"fold{fold}_train.csv")
+        fold_params["dev_path"] = os.path.join(folds_dir, f"fold{fold}_dev.csv")
+        fold_params["optuna"] = trial          # keeps "optuna mode" behaviour (no prediction files / official scoring)
+        fold_params["report_epochs"] = False   # pruning happens per fold below, not per epoch
+        trainer = Trainer(params=fold_params)
+        fold_scores.append(float(trainer.evaluation_loop(partition="dev", print_results=False)["f1_weighted"]))
+        del trainer
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        # Report the running mean after each completed fold so bad configurations are pruned early.
+        trial.set_user_attr("fold_scores", fold_scores)
+        trial.report(float(np.mean(fold_scores)), step=fold)
+        if trial.should_prune():
+            raise optuna.TrialPruned()
+
+    return float(np.mean(fold_scores))
 
 
 if __name__ == "__main__":
@@ -49,6 +64,8 @@ if __name__ == "__main__":
     parser.add_argument("--is_optuna_trial", action=argparse.BooleanOptionalAction, help="Whether this run is an Optuna hyperparameter optimization trial.", required=True)
     parser.add_argument("--study_name", type=str, help="Optuna study name")
     parser.add_argument("--storage_name", type=str, help="Optuna storage name")
+    parser.add_argument("--folds_dir", type=str, help="Directory with fold{i}_train.csv / fold{i}_dev.csv (made by make_folds.py). Required with --is_optuna_trial.")
+    parser.add_argument("--n_folds", type=int, default=5, help="Number of folds in --folds_dir to average over.")
     parser.add_argument("--n_trials", type=int, help="Optuna number of trials")
     
     parser.add_argument("--save_path", type=str, help="Path to save the trained model.")
@@ -62,7 +79,7 @@ if __name__ == "__main__":
         raise Exception("At least one of --do_train or --do_test must be True.")
     
     if args.do_train:
-        assert args.train_path is not None and os.path.isfile(path=args.train_path), "A valid --train_path must be specified when --do_train is True."
+        assert args.is_optuna_trial or (args.train_path is not None and os.path.isfile(path=args.train_path)), "A valid --train_path must be specified when --do_train is True."
         if not args.is_optuna_trial:
             assert all(arg is not None for arg in [args.dropout, args.warmup_pcrt, args.lr, args.batch_size, args.wd, args.num_epochs]), "When --do_train is True, --dropout, --warmup_pcrt, --lr, --batch_size, --wd and --num_epochs must be specified."
             assert 0 <= args.dropout <= 0.5, "--dropout must be between 0 and 0.5."
@@ -72,7 +89,7 @@ if __name__ == "__main__":
             assert 1 <= args.num_epochs <= 10, "--num_epochs must be between 1 and 10."
             assert 8 <= args.batch_size <= 64 and args.batch_size % 8 == 0, "--batch_size must be a multiple of 8 and less than or equal to 64."
         if args.do_dev:
-            assert args.dev_path is not None and os.path.isfile(path=args.dev_path), "A valid --dev_path must be specified when --do_dev is True."
+            assert args.is_optuna_trial or (args.dev_path is not None and os.path.isfile(path=args.dev_path)), "A valid --dev_path must be specified when --do_dev is True."
 
     if args.do_dev and not args.do_train:
         raise Exception("--do_dev can only be True if --do_train is also True.")
@@ -91,6 +108,8 @@ if __name__ == "__main__":
         assert args.epoch_to_stop is None, "--epoch_to_stop must not be specified when --is_optuna_trial is True."
         assert not args.do_test, "--do_test must not be specified when --is_optuna_trial is True."
         assert args.test_path is None, "--test_path must not be specified when --is_optuna_trial is True."
+        assert args.folds_dir is not None and all(os.path.isfile(os.path.join(args.folds_dir, f"fold{i}_{s}.csv")) for i in range(args.n_folds) for s in ("train", "dev")), "--folds_dir must contain fold{i}_train.csv and fold{i}_dev.csv for every fold when --is_optuna_trial is True (run make_folds.py)."
+        assert args.train_path is None and args.dev_path is None, "--train_path/--dev_path must not be set with --is_optuna_trial; data comes from --folds_dir."
         assert args.study_name is not None, "--study_name must be specified when --is_optuna_trial is True."
         assert args.storage_name is not None, "--storage_name must be specified when --is_optuna_trial is True."
         assert args.n_trials is not None and args.n_trials > 0, "--n_trials must be a positive integer when --is_optuna_trial is True."
@@ -130,7 +149,7 @@ if __name__ == "__main__":
     }
     
     if args.is_optuna_trial:
-        func = lambda trial: objective(trial=trial, params=params)
+        func = lambda trial: objective(trial=trial, params=params, folds_dir=args.folds_dir, n_folds=args.n_folds)
         study = optuna.create_study(study_name=args.study_name, storage=args.storage_name, direction="maximize", load_if_exists=False)
         # study = optuna.load_study(study_name=args.study_name, storage=args.storage_name)
         study.optimize(func=func, n_trials=args.n_trials, gc_after_trial=True)
@@ -146,7 +165,9 @@ if __name__ == "__main__":
         print("Best trial:")
         trial = study.best_trial
 
-        print("Value: ", trial.value)
+        print("Value (mean weighted F1 over folds): ", trial.value)
+        fs = trial.user_attrs.get("fold_scores", [])
+        print("Per-fold weighted F1: ", [round(s, 4) for s in fs], "| std:", round(float(np.std(fs)), 4))
 
         print("Params:")
         for key, value in trial.params.items():
